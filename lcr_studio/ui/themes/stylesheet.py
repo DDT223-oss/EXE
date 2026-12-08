@@ -106,3 +106,6 @@ QCheckBox::indicator:checked {
     border-color: #38bdf8;
 }
 """
+
+DARK_QSS = DARK_STYLESHEET
+LIGHT_QSS = DARK_STYLESHEET
