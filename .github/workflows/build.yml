@@ -1,0 +1,37 @@
+name: Build Desktop Releases
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt pyinstaller
+      - run: pyinstaller --noconfirm --onefile --windowed --name LCR-Studio lcr_studio/main.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LCR-Studio-Windows-exe
+          path: dist/LCR-Studio.exe
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: |
+          sudo apt-get update && sudo apt-get install -y libxcb-cursor0 libgl1 libxkbcommon-x11-0
+          pip install -r requirements.txt pyinstaller
+          pyinstaller --noconfirm --onefile --windowed --name LCR-Studio lcr_studio/main.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LCR-Studio-Linux-binary
+          path: dist/LCR-Studio

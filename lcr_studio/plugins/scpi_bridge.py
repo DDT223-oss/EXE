@@ -1,0 +1,2 @@
+class ScpiBridge:
+    name = 'ScpiBridge'

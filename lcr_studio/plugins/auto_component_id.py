@@ -1,0 +1,2 @@
+class AutoComponentId:
+    name = 'AutoComponentId'

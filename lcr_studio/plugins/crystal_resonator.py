@@ -1,0 +1,2 @@
+class CrystalResonator:
+    name = 'CrystalResonator'

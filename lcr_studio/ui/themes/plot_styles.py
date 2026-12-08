@@ -1,0 +1,3 @@
+PLOT_BG = '#141a22'
+TRACE_CYAN = '#00e5ff'
+TRACE_AMBER = '#ffb300'

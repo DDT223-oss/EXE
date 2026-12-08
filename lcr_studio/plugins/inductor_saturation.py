@@ -1,0 +1,2 @@
+class InductorSaturation:
+    name = 'InductorSaturation'
