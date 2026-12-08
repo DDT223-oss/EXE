@@ -13,13 +13,14 @@ from lcr_studio.hardware.serial_worker import SerialWorker
 from lcr_studio.ui.themes.stylesheet import DARK_STYLESHEET
 from lcr_studio.ui.widgets.history_table import HistoryTable
 from lcr_studio.ui.widgets.readout_panel import ReadoutPanel
+from lcr_studio.ui.widgets.vector_scope import VectorScope
 
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("LCR Studio — RP2354B Precision Impedance Station")
-        self.resize(1380, 840)
+        self.resize(1440, 880)
         self.setStyleSheet(DARK_STYLESHEET)
 
         self.worker = SerialWorker(self)
@@ -28,8 +29,12 @@ class MainWindow(QMainWindow):
         self.worker.error_occurred.connect(self._on_serial_error)
 
         self._recording = True
-        self._sweep_freqs = []
-        self._sweep_z = []
+        self._sample_idx = []
+        self._z_hist = []
+        self._phase_hist = []
+        self._r_hist = []
+        self._x_hist = []
+        self._waterfall_buf = np.zeros((40, 80))
 
         self._build_ui()
         self._refresh_ports()
@@ -43,13 +48,11 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         root_layout.addWidget(self.tabs)
 
-        # TAB 1: Live Measurements & Tolerance Sorter
         meas_tab = QWidget()
         meas_layout = QHBoxLayout(meas_tab)
         splitter = QSplitter(Qt.Horizontal)
         meas_layout.addWidget(splitter)
 
-        # Left Column: LCD Readout + Hardware Bar + Tolerance Alerts
         left_widget = QWidget()
         left_layout = QVBoxLayout(left_widget)
         left_layout.setContentsMargins(0, 0, 4, 0)
@@ -58,6 +61,7 @@ class MainWindow(QMainWindow):
         self.readout = ReadoutPanel()
         top_bar.addWidget(self.readout, stretch=3)
 
+        right_top_col = QVBoxLayout()
         conn_box = QGroupBox("RP2354B USB")
         conn_layout = QVBoxLayout(conn_box)
         port_row = QHBoxLayout()
@@ -75,14 +79,22 @@ class MainWindow(QMainWindow):
         self.connect_btn.clicked.connect(self._toggle_connection)
         conn_layout.addWidget(self.connect_btn)
 
-        self.status_lbl = QLabel("Awaiting RP2354B")
+        self.status_lbl = QLabel("Awaiting Hardware")
         self.status_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
         conn_layout.addWidget(self.status_lbl)
-        top_bar.addWidget(conn_box, stretch=1)
+        right_top_col.addWidget(conn_box)
+
+        scope_box = QGroupBox("V/I Phasor Scope")
+        scope_l = QVBoxLayout(scope_box)
+        scope_l.setContentsMargins(4, 6, 4, 4)
+        self.vector_scope = VectorScope()
+        scope_l.addWidget(self.vector_scope)
+        right_top_col.addWidget(scope_box)
+
+        top_bar.addLayout(right_top_col, stretch=1)
         left_layout.addLayout(top_bar)
 
-        # Stimulus Controls Bar
-        stim_box = QGroupBox("Stimulus & Equivalent Circuit")
+        stim_box = QGroupBox("DDS Excitation & Equivalent Circuit")
         stim_layout = QHBoxLayout(stim_box)
         self.freq_combo = QComboBox()
         self.freq_combo.addItems(["100 Hz", "120 Hz", "1 kHz", "10 kHz", "100 kHz", "250 kHz"])
@@ -113,8 +125,7 @@ class MainWindow(QMainWindow):
         stim_layout.addWidget(self.bias_spin)
         left_layout.addWidget(stim_box)
 
-        # Tolerance Alerts and Value Filters (R, C, L)
-        tol_group = QGroupBox("Tolerance Alerts and Value Filters")
+        tol_group = QGroupBox("Tolerance Alerts and Component Binning")
         tol_layout = QVBoxLayout(tol_group)
         self.alert_rules = {}
         for comp, unit_list, default_val in [
@@ -124,7 +135,7 @@ class MainWindow(QMainWindow):
         ]:
             sub = QGroupBox(comp)
             sub_l = QHBoxLayout(sub)
-            en = QCheckBox("Primary Alert")
+            en = QCheckBox("Alert")
             nom = QDoubleSpinBox()
             nom.setRange(0.0001, 1e6)
             nom.setDecimals(4)
@@ -149,7 +160,6 @@ class MainWindow(QMainWindow):
         left_layout.addWidget(tol_group)
         splitter.addWidget(left_widget)
 
-        # Right Column: Live Pass/Fail Measurement Table + Sweep Plot
         right_splitter = QSplitter(Qt.Vertical)
         log_container = QWidget()
         log_layout = QVBoxLayout(log_container)
@@ -173,34 +183,56 @@ class MainWindow(QMainWindow):
         log_layout.addLayout(ctrl_row)
         right_splitter.addWidget(log_container)
 
-        # Live Impedance / Sweep Plot
         pg.setConfigOptions(antialias=True)
-        self.plot_widget = pg.PlotWidget(title="Live |Z| & Phase Response")
-        self.plot_widget.setBackground("#0f1218")
-        self.plot_widget.showGrid(x=True, y=True, alpha=0.25)
-        self.plot_widget.setLabel("left", "Impedance |Z|", units="Ω")
-        self.plot_widget.setLabel("bottom", "Sample / Frequency", units="Hz")
-        self.z_curve = self.plot_widget.plot(pen=pg.mkPen("#38bdf8", width=2))
-        right_splitter.addWidget(self.plot_widget)
-        right_splitter.setSizes([520, 260])
+        self.plot_tabs = QTabWidget()
+
+        self.bode_plot = pg.PlotWidget(title="Impedance |Z| (Cyan) & Phase θ (Amber)")
+        self.bode_plot.setBackground("#090c10")
+        self.bode_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.bode_plot.setLabel("left", "|Z|", units="Ω")
+        self.z_curve = self.bode_plot.plot(pen=pg.mkPen("#38bdf8", width=2))
+        self.phase_curve = self.bode_plot.plot(pen=pg.mkPen("#f59e0b", width=1.5, style=Qt.DashLine))
+        self.plot_tabs.addTab(self.bode_plot, "Bode & Phase Trace")
+
+        self.nyquist_plot = pg.PlotWidget(title="Nyquist Complex Impedance Plane (R vs -X)")
+        self.nyquist_plot.setBackground("#090c10")
+        self.nyquist_plot.showGrid(x=True, y=True, alpha=0.25)
+        self.nyquist_plot.setLabel("left", "-Reactance (-X)", units="Ω")
+        self.nyquist_plot.setLabel("bottom", "Resistance (R)", units="Ω")
+        self.nyquist_curve = self.nyquist_plot.plot(pen=pg.mkPen("#10b981", width=2), symbol="o", symbolSize=5, symbolBrush="#34d399")
+        self.plot_tabs.addTab(self.nyquist_plot, "Nyquist Plane")
+
+        self.waterfall_view = pg.PlotWidget(title="2D Sweep Spectrogram / Resonance Waterfall")
+        self.waterfall_view.setBackground("#090c10")
+        self.waterfall_img = pg.ImageItem()
+        self.waterfall_img.setLookupTable(pg.colormap.get("viridis").getLookupTable())
+        self.waterfall_view.addItem(self.waterfall_img)
+        self.plot_tabs.addTab(self.waterfall_view, "2D Waterfall Heatmap")
+
+        right_splitter.addWidget(self.plot_tabs)
+        right_splitter.setSizes([470, 320])
 
         splitter.addWidget(right_splitter)
-        splitter.setSizes([540, 820])
+        splitter.setSizes([580, 840])
         self.tabs.addTab(meas_tab, "Measurements & Sorter")
 
-        # TAB 2: Instrument Server & Step Sequence Setup
         setup_tab = QWidget()
         setup_layout = QHBoxLayout(setup_tab)
         self.inst_tree = QTreeWidget()
-        self.inst_tree.setHeaderLabels(["Instrument / Channel", "Address / Pin", "Status"])
-        root_dev = QTreeWidgetItem(["RP2354B LCR Front-End", "USB-CDC High-Speed", "Ready"])
-        for ch in ["DDS Excitation Generator (10 Hz – 250 kHz)", "PGA Current Sense Amplifier", "24-bit Dual-Channel IQ ADC", "DC Bias DAC (-5V to +5V)"]:
-            root_dev.addChild(QTreeWidgetItem([ch, "Internal", "Active"]))
+        self.inst_tree.setHeaderLabels(["Instrument / Channel", "Address / Interface", "Status"])
+        root_dev = QTreeWidgetItem(["RP2354B Precision LCR Station", "USB-CDC High-Speed", "Ready"])
+        for ch in [
+            "DDS Excitation Synthesizer (10 Hz – 250 kHz)",
+            "Programmable Gain TIA Current Sensor",
+            "24-bit Dual-Channel Simultaneous IQ ADC",
+            "DC Bias Voltage Source (-5.0 V to +5.0 V)",
+        ]:
+            root_dev.addChild(QTreeWidgetItem([ch, "RP2354B Core", "Active"]))
         self.inst_tree.addTopLevelItem(root_dev)
         self.inst_tree.expandAll()
         setup_layout.addWidget(self.inst_tree, stretch=1)
 
-        seq_box = QGroupBox("Frequency & Bias Step Sequence")
+        seq_box = QGroupBox("Automated Frequency & Bias Step Sequence")
         seq_form = QFormLayout(seq_box)
         self.start_freq = QDoubleSpinBox(); self.start_freq.setRange(10, 250000); self.start_freq.setValue(100); self.start_freq.setSuffix(" Hz")
         self.stop_freq = QDoubleSpinBox(); self.stop_freq.setRange(10, 250000); self.stop_freq.setValue(100000); self.stop_freq.setSuffix(" Hz")
@@ -264,18 +296,22 @@ class MainWindow(QMainWindow):
         r_ohm = data["r_ohm"]
         x_ohm = data["x_ohm"]
         omega = 2.0 * math.pi * freq_hz
+        z_mag = math.hypot(r_ohm, x_ohm)
+        theta_deg = math.degrees(math.atan2(x_ohm, max(abs(r_ohm), 1e-9)))
+        q_factor = abs(x_ohm) / max(abs(r_ohm), 1e-9)
+        d_factor = 1.0 / max(q_factor, 1e-9)
 
         if x_ohm < -1e-6:
             sym = "C"
             c_f = -1.0 / (omega * x_ohm)
-            prim_str, scaled, unit_str = self._format_unit(c_f, [("pF", 1e-12), ("nF", 1e-9), ("µF", 1e-6)])
+            prim_str, scaled, _ = self._format_unit(c_f, [("pF", 1e-12), ("nF", 1e-9), ("µF", 1e-6)])
         elif x_ohm > 1e-6:
             sym = "L"
             l_h = x_ohm / omega
-            prim_str, scaled, unit_str = self._format_unit(l_h, [("nH", 1e-9), ("µH", 1e-6), ("mH", 1e-3)])
+            prim_str, scaled, _ = self._format_unit(l_h, [("nH", 1e-9), ("µH", 1e-6), ("mH", 1e-3)])
         else:
             sym = "R"
-            prim_str, scaled, unit_str = self._format_unit(r_ohm, [("Ω", 1.0), ("kΩ", 1e3), ("MΩ", 1e6)])
+            prim_str, scaled, _ = self._format_unit(r_ohm, [("Ω", 1.0), ("kΩ", 1e3), ("MΩ", 1e6)])
 
         sec_str = f"R={r_ohm:.3f}Ω" if sym != "R" else f"X={x_ohm:.3f}Ω"
         freq_str = f"{freq_hz/1000:.1f}kHz" if freq_hz >= 1000 else f"{freq_hz:.0f}Hz"
@@ -293,7 +329,13 @@ class MainWindow(QMainWindow):
                 tol_str = f"{err_pct:.1f}%"
                 passed = err_pct <= rule["pct"].value()
 
-        self.readout.update_reading(sym, prim_str, sec_str, freq_str, lvl_str, data["mode"], f"TOL: {tol_str or 'N/A'}")
+        self.readout.update_reading(
+            sym, prim_str, sec_str, freq_str, lvl_str, data["mode"],
+            tol_text=f"TOL: {tol_str or 'N/A'}", passed=passed,
+            q_val=f"{q_factor:.2f}", d_val=f"{d_factor:.4f}",
+            theta_val=f"{theta_deg:+.1f}°", z_val=f"{z_mag:.2f}Ω"
+        )
+        self.vector_scope.set_vector(theta_deg, min(1.0, z_mag / 10000.0))
 
         if self._recording:
             self.history_table.add_measurement({
@@ -305,16 +347,30 @@ class MainWindow(QMainWindow):
                 "level_str": lvl_str,
                 "mode": data["mode"],
                 "tol_str": tol_str,
-                "sec_tol_str": "",
+                "sec_tol_str": f"{theta_deg:+.1f}°",
             }, passed)
 
-        z_mag = math.hypot(r_ohm, x_ohm)
-        self._sweep_freqs.append(len(self._sweep_z) + 1)
-        self._sweep_z.append(z_mag)
-        if len(self._sweep_z) > 300:
-            self._sweep_freqs = self._sweep_freqs[-300:]
-            self._sweep_z = self._sweep_z[-300:]
-        self.z_curve.setData(self._sweep_freqs, self._sweep_z)
+        self._sample_idx.append(len(self._z_hist) + 1)
+        self._z_hist.append(z_mag)
+        self._phase_hist.append(theta_deg)
+        self._r_hist.append(r_ohm)
+        self._x_hist.append(-x_ohm)
+
+        if len(self._z_hist) > 250:
+            self._sample_idx = self._sample_idx[-250:]
+            self._z_hist = self._z_hist[-250:]
+            self._phase_hist = self._phase_hist[-250:]
+            self._r_hist = self._r_hist[-250:]
+            self._x_hist = self._x_hist[-250:]
+
+        self.z_curve.setData(self._sample_idx, self._z_hist)
+        self.phase_curve.setData(self._sample_idx, self._phase_hist)
+        self.nyquist_curve.setData(self._r_hist, self._x_hist)
+
+        self._waterfall_buf = np.roll(self._waterfall_buf, -1, axis=0)
+        row_sig = np.exp(-((np.linspace(-1, 1, 80) - (theta_deg / 90.0)) ** 2) / 0.08) * min(z_mag, 5000.0)
+        self._waterfall_buf[-1, :] = row_sig
+        self.waterfall_img.setImage(self._waterfall_buf.T, autoLevels=True)
 
     @staticmethod
     def _format_unit(val: float, scales: list[tuple[str, float]]) -> tuple[str, float, str]:
